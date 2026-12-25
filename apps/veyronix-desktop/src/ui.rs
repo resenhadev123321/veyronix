@@ -243,7 +243,7 @@ impl VeyronixApp {
             .fixed_pos(drag_rect.min)
             .order(egui::Order::Background)
             .show(ctx, |ui| {
-                let resp = ui.allocate_rect(drag_rect, Sense::drag());
+                let resp = ui.allocate_exact_size(drag_rect.size(), Sense::drag()).1;
                 if resp.drag_started() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -258,7 +258,7 @@ impl VeyronixApp {
             .fixed_pos(grip.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let resp = ui.allocate_rect(grip, Sense::drag());
+                let resp = ui.allocate_exact_size(grip.size(), Sense::drag()).1;
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeSouthEast);
                 }
