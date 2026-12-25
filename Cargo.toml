@@ -12,7 +12,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license-file = "LICENSE"
 authors = ["resenhadev"]
 repository = "https://github.com/resenhadev123321/veyronix"
 

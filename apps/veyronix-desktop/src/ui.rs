@@ -1905,7 +1905,7 @@ impl VeyronixApp {
                             );
                             ui.label(
                                 RichText::new(format!(
-                                    "Versão 0.1.0 · MIT + No Capture License (MITNC-1.1) · {}",
+                                    "Versão 0.1.0 · {}",
                                     current_platform_name()
                                 ))
                                 .size(12.0)

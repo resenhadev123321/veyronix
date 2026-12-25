@@ -6,7 +6,6 @@
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Plataformas](https://img.shields.io/badge/plataformas-Linux%20%7C%20Windows%20%7C%20Android-informational)](#-requisitos)
-[![Licença](https://img.shields.io/badge/licença-MITNC--1.1-blue)](LICENSE)
 
 Criado e assinado por **resenhadev**
 </div>
@@ -27,7 +26,7 @@ O projeto é organizado como um *workspace* Rust com bibliotecas reutilizáveis 
 - [Atualizações](#-atualizações)
 - [Estrutura do repositório](#-estrutura-do-repositório)
 - [Segurança](#-segurança)
-- [Licença e autoria](#-licença-e-autoria)
+- [Autoria](#-autoria)
 
 ## ✨ Recursos
 
@@ -171,8 +170,7 @@ veyronix/
 │   ├── veyronix-net/           # TCP, descoberta LAN e relay
 │   ├── veyronix-platform/      # Captura/entrada Linux e Windows
 │   └── veyronix-android-jni/   # Ponte JNI para Android
-├── assets/lets-icons/          # Ícones SVG (Lets Icons)
-└── LICENSE                     # MIT + No Capture License (MITNC-1.1)
+└── assets/lets-icons/          # Ícones SVG (Lets Icons)
 ```
 
 ## 🔒 Segurança
@@ -182,6 +180,6 @@ veyronix/
 - Permissões de áudio, clipboard, arquivos e janelas podem ser negadas individualmente no popup de solicitação.
 - Para conexões fora da rede local, use um servidor relay confiável ou uma VPN/rede privada.
 
-## 📄 Licença e autoria
+## 👤 Autoria
 
-Copyright (c) 2026 **resenhadev** — distribuído sob a **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), baseada em [the-shop/mitnc](https://github.com/the-shop/mitnc). Veja o texto completo em [LICENSE](LICENSE).
+Criado e assinado por **resenhadev**.

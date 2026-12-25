@@ -1892,7 +1892,7 @@ private fun MobileAboutScreen(
             Column {
                 Text("Veyronix", color = VeyronixColors.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                 Text("Conecte. Controle. Faça mais.", color = VeyronixColors.AccentBlueText, fontSize = 13.sp)
-                Text("v$appVersion · MIT + No Capture License (MITNC-1.1)", color = VeyronixColors.TextMuted, fontSize = 11.sp)
+                Text("v$appVersion", color = VeyronixColors.TextMuted, fontSize = 11.sp)
             }
         }
         Surface(
