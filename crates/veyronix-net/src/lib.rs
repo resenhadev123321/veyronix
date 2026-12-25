@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, Mutex};
 use tracing::{debug, info, warn};
 use veyronix_proto::{
-    DiscoveryBeacon, HandshakeHello, NodeIdentity, SessionCipher, WireMessage, DISCOVERY_PORT,
+    DiscoveryBeacon, HandshakeHello, NodeIdentity, RecvCipher, SendCipher, SessionCipher,
+    WireMessage, DISCOVERY_PORT,
 };
 
 /// Maximum single frame/message payload size (32 MiB).
@@ -38,9 +40,19 @@ impl EncryptedStream {
         device_name: String,
         platform: String,
     ) -> Result<Self> {
-        let stream = TcpStream::connect(addr).await?;
+        let stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TcpStream::connect(addr),
+        )
+        .await
+        .map_err(|_| anyhow!("tempo esgotado ao conectar em {addr}"))??;
         stream.set_nodelay(true)?;
-        Self::handshake(stream, identity, device_name, platform, true).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Self::handshake(stream, identity, device_name, platform, true),
+        )
+        .await
+        .map_err(|_| anyhow!("tempo esgotado no handshake com {addr}"))?
     }
 
     /// Perform client-side handshake via a Veyronix Relay server targeting `target_id`.
@@ -51,7 +63,12 @@ impl EncryptedStream {
         device_name: String,
         platform: String,
     ) -> Result<Self> {
-        let mut stream = TcpStream::connect(relay_addr).await?;
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TcpStream::connect(relay_addr),
+        )
+        .await
+        .map_err(|_| anyhow!("tempo esgotado ao conectar ao relay {relay_addr}"))??;
         stream.set_nodelay(true)?;
         let hello = RelayHello::ConnectTo {
             target_id: target_id.chars().filter(|c| c.is_ascii_digit()).collect(),
@@ -60,11 +77,21 @@ impl EncryptedStream {
         write_raw_frame(&mut stream, &bytes).await?;
         // Wait for 1-byte relay OK (1) or NOT_FOUND (0)
         let mut status = [0u8; 1];
-        stream.read_exact(&mut status).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_exact(&mut status),
+        )
+        .await
+        .map_err(|_| anyhow!("tempo esgotado aguardando resposta do relay"))??;
         if status[0] != 1 {
-            return Err(anyhow!("relay: target ID {target_id} is not online"));
+            return Err(anyhow!("relay: ID {target_id} não está online no relay"));
         }
-        Self::handshake(stream, identity, device_name, platform, true).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Self::handshake(stream, identity, device_name, platform, true),
+        )
+        .await
+        .map_err(|_| anyhow!("tempo esgotado no handshake via relay"))?
     }
 
     /// Perform server-side handshake on an accepted TCP connection.
@@ -125,6 +152,63 @@ impl EncryptedStream {
 
     pub fn peer_addr(&self) -> Result<SocketAddr> {
         Ok(self.stream.peer_addr()?)
+    }
+
+    /// Splits into independent reader and writer halves so concurrent reads and writes
+    /// are 100% cancel-safe under `tokio::select!` or separate tasks.
+    pub fn into_split(self) -> (EncryptedReader, EncryptedWriter) {
+        let (read_half, write_half) = self.stream.into_split();
+        let (send_cipher, recv_cipher) = self.cipher.split();
+        (
+            EncryptedReader {
+                stream: read_half,
+                cipher: recv_cipher,
+            },
+            EncryptedWriter {
+                stream: write_half,
+                cipher: send_cipher,
+            },
+        )
+    }
+}
+
+pub struct EncryptedReader {
+    stream: OwnedReadHalf,
+    cipher: RecvCipher,
+}
+
+impl EncryptedReader {
+    pub async fn recv(&mut self) -> Result<WireMessage> {
+        let mut len_buf = [0u8; 4];
+        self.stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(anyhow!("incoming frame too large: {} bytes", len));
+        }
+        let mut ct = vec![0u8; len];
+        self.stream.read_exact(&mut ct).await?;
+        let pt = self.cipher.decrypt(&ct)?;
+        let msg: WireMessage = bincode::deserialize(&pt)?;
+        Ok(msg)
+    }
+}
+
+pub struct EncryptedWriter {
+    stream: OwnedWriteHalf,
+    cipher: SendCipher,
+}
+
+impl EncryptedWriter {
+    pub async fn send(&mut self, msg: &WireMessage) -> Result<()> {
+        let pt = bincode::serialize(msg)?;
+        let ct = self.cipher.encrypt(&pt)?;
+        if ct.len() > MAX_FRAME_BYTES {
+            return Err(anyhow!("outgoing frame too large: {} bytes", ct.len()));
+        }
+        let len = (ct.len() as u32).to_be_bytes();
+        self.stream.write_all(&len).await?;
+        self.stream.write_all(&ct).await?;
+        Ok(())
     }
 }
 

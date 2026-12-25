@@ -8,6 +8,11 @@ license-file.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+anyhow.workspace = true
 jni = "0.21"
+serde.workspace = true
+serde_json = "1.0"
+tokio.workspace = true
 veyronix-proto = { path = "../veyronix-proto" }
 veyronix-media = { path = "../veyronix-media" }
+veyronix-net = { path = "../veyronix-net" }

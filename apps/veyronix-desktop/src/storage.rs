@@ -144,6 +144,20 @@ impl PersistedData {
         self.save();
     }
 
+    /// Extracts a 9-digit Veyronix ID only if `raw` is not an IP/host:port address.
+    pub fn extract_pure_veyronix_id(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.contains('.') || trimmed.contains(':') {
+            return None;
+        }
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 9 {
+            Some(digits)
+        } else {
+            None
+        }
+    }
+
     pub fn add_contact(
         &mut self,
         name: String,
@@ -154,12 +168,7 @@ impl PersistedData {
     ) {
         let id = self.next_contact_id.max(1);
         self.next_contact_id = id + 1;
-        let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
-        let veyronix_id = if digits.len() == 9 && !target.contains('.') && !target.contains(':') {
-            Some(digits)
-        } else {
-            None
-        };
+        let veyronix_id = Self::extract_pure_veyronix_id(&target);
         self.contacts.push(Contact {
             id,
             name,
@@ -173,13 +182,29 @@ impl PersistedData {
         self.save();
     }
 
-    /// Pins or verifies an Ed25519 public key for a matching saved contact.
+    /// Pins or verifies an Ed25519 public key for a matching saved contact (by ID or target address).
     /// Returns `Err` if a previously pinned key does NOT match (possible MITM).
     pub fn verify_or_pin_contact_key(&mut self, peer_id: &str, pubkey: [u8; 32]) -> Result<(), String> {
+        self.verify_or_pin_contact_key_with_target(peer_id, None, pubkey)
+    }
+
+    pub fn verify_or_pin_contact_key_with_target(
+        &mut self,
+        peer_id: &str,
+        connected_target: Option<&str>,
+        pubkey: [u8; 32],
+    ) -> Result<(), String> {
         let clean: String = peer_id.chars().filter(|c| c.is_ascii_digit()).collect();
         if let Some(c) = self.contacts.iter_mut().find(|c| {
-            c.veyronix_id.as_deref() == Some(clean.as_str())
-                || c.target.chars().filter(|ch| ch.is_ascii_digit()).collect::<String>() == clean
+            let id_match = !clean.is_empty()
+                && (c.veyronix_id.as_deref() == Some(clean.as_str())
+                    || Self::extract_pure_veyronix_id(&c.target).as_deref() == Some(clean.as_str()));
+            let target_match = connected_target.is_some_and(|ct| {
+                let c_trim = c.target.trim();
+                c_trim.eq_ignore_ascii_case(ct)
+                    || format!("{c_trim}:{DEFAULT_PORT}").eq_ignore_ascii_case(ct)
+            });
+            id_match || target_match
         }) {
             if let Some(pinned) = c.pinned_pubkey {
                 if pinned != pubkey {

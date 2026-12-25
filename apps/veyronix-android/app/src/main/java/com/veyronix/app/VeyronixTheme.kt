@@ -1,5 +1,9 @@
 package com.veyronix.app
 
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TextFieldColors
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 object VeyronixColors {
@@ -20,6 +24,42 @@ object VeyronixColors {
     val StatusOnline = Color(0xFF22C55E)
     val StatusOffline = Color(0xFF6B7280)
     val DangerRed = Color(0xFFC82A34)
+}
+
+val VeyronixDarkColorScheme = darkColorScheme(
+    primary = VeyronixColors.AccentBlue,
+    onPrimary = Color.White,
+    secondary = VeyronixColors.AccentBlueText,
+    background = VeyronixColors.BgMain,
+    onBackground = VeyronixColors.TextPrimary,
+    surface = VeyronixColors.BgCard,
+    onSurface = VeyronixColors.TextPrimary,
+    surfaceVariant = VeyronixColors.BgCardInner,
+    onSurfaceVariant = VeyronixColors.TextSecondary,
+    outline = VeyronixColors.BorderInput,
+    error = VeyronixColors.DangerRed,
+)
+
+@Composable
+fun veyronixTextFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = VeyronixColors.AccentBlue,
+    unfocusedBorderColor = VeyronixColors.BorderInput,
+    focusedContainerColor = VeyronixColors.BgInput,
+    unfocusedContainerColor = VeyronixColors.BgInput,
+    focusedTextColor = VeyronixColors.TextPrimary,
+    unfocusedTextColor = VeyronixColors.TextPrimary,
+    focusedLabelColor = VeyronixColors.AccentBlueText,
+    unfocusedLabelColor = VeyronixColors.TextSecondary,
+    cursorColor = VeyronixColors.AccentBlueText,
+)
+
+fun formatVeyronixId(raw: String): String {
+    val digits = raw.filter { it.isDigit() }
+    return if (digits.length == 9 && !raw.contains('.') && !raw.contains(':')) {
+        "${digits.substring(0, 3)} ${digits.substring(3, 6)} ${digits.substring(6, 9)}"
+    } else {
+        raw
+    }
 }
 
 enum class MobileTab(val label: String) {

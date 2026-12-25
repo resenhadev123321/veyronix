@@ -4025,8 +4025,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "veyronix-android-jni"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "jni 0.21.1",
+ "serde",
+ "serde_json",
+ "tokio",
  "veyronix-media",
+ "veyronix-net",
  "veyronix-proto",
 ]
 
@@ -4077,7 +4082,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
- "tracing",
  "veyronix-proto",
  "windows 0.59.0",
  "x11rb",
@@ -4089,14 +4093,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
- "bincode",
  "blake3",
  "chacha20poly1305",
  "ed25519-dalek",
  "hex",
  "rand",
  "serde",
- "thiserror 2.0.24",
  "x25519-dalek",
 ]
 

@@ -6,7 +6,6 @@ license-file.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tracing.workspace = true
 veyronix-proto = { path = "../veyronix-proto" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

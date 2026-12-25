@@ -82,6 +82,9 @@ pub struct VeyronixApp {
     settings_saved_feedback: Option<String>,
     send_file_path: String,
     show_send_file_bar: bool,
+    remote_zoom: f32,
+    remote_fullscreen: bool,
+    remote_mouse_down: [bool; 3],
     shots: Option<crate::shot::Shots>,
 }
 
@@ -162,6 +165,9 @@ impl VeyronixApp {
             settings_saved_feedback: None,
             send_file_path: String::new(),
             show_send_file_bar: false,
+            remote_zoom: 1.0,
+            remote_fullscreen: false,
+            remote_mouse_down: [false; 3],
             shots: crate::shot::Shots::from_env(),
         }
     }
@@ -201,14 +207,14 @@ impl VeyronixApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                    if window_ctrl_button(ui, "—", false).clicked() {
+                    if window_ctrl_button(ui, WinCtrl::Minimize).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
                     let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    if window_ctrl_button(ui, "□", false).clicked() {
+                    if window_ctrl_button(ui, WinCtrl::Maximize(is_max)).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                     }
-                    if window_ctrl_button(ui, "✕", true).clicked() {
+                    if window_ctrl_button(ui, WinCtrl::Close).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -451,7 +457,7 @@ impl VeyronixApp {
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(40.0);
+            ui.add_space(26.0);
             ui.horizontal(|ui| {
                 ui.add_space(30.0);
                 let content_w = (panel_rect.width() - 60.0).max(520.0);
@@ -460,7 +466,7 @@ impl VeyronixApp {
 
                     ui.label(
                         RichText::new("Acesso remoto")
-                            .size(34.0)
+                            .size(32.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
@@ -468,18 +474,18 @@ impl VeyronixApp {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
                             RichText::new("de forma")
-                                .size(34.0)
+                                .size(32.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.label(
                             RichText::new("simples.")
-                                .size(34.0)
+                                .size(32.0)
                                 .strong()
                                 .color(ACCENT_BLUE_TEXT),
                         );
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new(
                             "Conecte-se a outros dispositivos ou permita\nque alguém acesse o seu, com segurança.",
@@ -488,7 +494,7 @@ impl VeyronixApp {
                         .color(TEXT_SECONDARY),
                     );
 
-                    ui.add_space(24.0);
+                    ui.add_space(18.0);
 
                     // PRIMARY ACTION CARD
                     egui::Frame::NONE
@@ -565,7 +571,25 @@ impl VeyronixApp {
 
                                         ui.add_space(10.0);
 
-                                        if primary_connect_button(
+                                        let connecting_tgt = self
+                                            .state
+                                            .lock()
+                                            .unwrap()
+                                            .connecting_target
+                                            .clone();
+                                        if connecting_tgt.is_some() {
+                                            if icon_action_button(
+                                                ui,
+                                                &self.icons,
+                                                IconId::Close,
+                                                "Cancelar",
+                                                DANGER_DARK,
+                                                DANGER_RED,
+                                                Vec2::new(132.0, 40.0),
+                                            ) {
+                                                let _ = self.tx.send(UiCommand::Disconnect);
+                                            }
+                                        } else if primary_connect_button(
                                             ui,
                                             &self.icons,
                                             "Conectar",
@@ -783,9 +807,11 @@ impl VeyronixApp {
 
                                                 ui.add_space(6.0);
 
-                                                // Explicit-width text column so names NEVER wrap vertically!
+                                                // Explicit-width text column so names NEVER wrap vertically and right-edge menu stays aligned!
                                                 let info_resp = ui
                                                     .allocate_ui(Vec2::new(text_w, 34.0), |ui| {
+                                                        ui.set_min_width(text_w);
+                                                        ui.set_max_width(text_w);
                                                         ui.vertical(|ui| {
                                                             ui.spacing_mut().item_spacing.y = 1.0;
                                                             ui.add(
@@ -994,8 +1020,9 @@ impl VeyronixApp {
                             });
                     });
 
-                    ui.add_space(14.0);
+                    ui.add_space(10.0);
                     ui.label(RichText::new(status_msg).size(11.5).color(TEXT_MUTED));
+                    ui.add_space(16.0);
                 });
             });
         });
@@ -1080,7 +1107,11 @@ impl VeyronixApp {
                                             ui.label(
                                                 RichText::new(format!(
                                                     "ID {} · {} · {}",
-                                                    p.veyronix_id, p.addr, p.platform
+                                                    crate::session::format_veyronix_id(
+                                                        &p.veyronix_id
+                                                    ),
+                                                    p.addr,
+                                                    p.platform
                                                 ))
                                                 .size(11.5)
                                                 .color(TEXT_SECONDARY),
@@ -1801,19 +1832,28 @@ impl VeyronixApp {
                                     Vec2::new(112.0, 34.0),
                                 ) {
                                     let mut s = self.state.lock().unwrap();
+                                    let prev_port = s.persisted.settings.listen_port;
                                     if !self.settings_device_name.trim().is_empty() {
                                         s.persisted.settings.device_name =
                                             self.settings_device_name.trim().to_string();
                                     }
                                     if let Ok(p) = self.settings_port.trim().parse::<u16>() {
-                                        s.persisted.settings.listen_port = p;
+                                        if p > 0 {
+                                            s.persisted.settings.listen_port = p;
+                                        }
                                     }
                                     s.persisted.settings.relay_server =
                                         self.settings_relay.trim().to_string();
                                     s.persisted.settings.lan_discovery = lan_disc;
+                                    let port_changed =
+                                        s.persisted.settings.listen_port != prev_port;
                                     s.persisted.save();
-                                    self.settings_saved_feedback =
-                                        Some("Configurações salvas com sucesso.".into());
+                                    self.settings_saved_feedback = Some(if port_changed {
+                                        "Salvo! A nova porta TCP entra em vigor ao reiniciar o app."
+                                            .into()
+                                    } else {
+                                        "Configurações salvas com sucesso.".into()
+                                    });
                                 }
                                 if let Some(msg) = &self.settings_saved_feedback {
                                     ui.add_space(8.0);
@@ -1879,6 +1919,7 @@ impl VeyronixApp {
                             );
                             ui.add_space(10.0);
                             for (k, v) in [
+                                ("Autoria", "Assinado por resenhadev"),
                                 ("Identidade", "Chave assimétrica Ed25519 + ID de 9 dígitos (BLAKE3)"),
                                 ("Troca de chaves", "X25519 efêmero com assinatura Ed25519"),
                                 ("Cifra de sessão", "ChaCha20-Poly1305 AEAD ponta a ponta"),
@@ -1918,11 +1959,13 @@ impl VeyronixApp {
                     r.veyronix_id.clone(),
                     r.platform.clone(),
                     r.permissions,
+                    60u64.saturating_sub(r.created.elapsed().as_secs()),
                 )
             })
         };
 
-        let Some((req_id, device_name, remote_ip, veyronix_id, platform, mut perms)) = pending
+        let Some((req_id, device_name, remote_ip, veyronix_id, platform, mut perms, rem_secs)) =
+            pending
         else {
             return;
         };
@@ -2046,11 +2089,14 @@ impl VeyronixApp {
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(
-                                    RichText::new(&device_name)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&device_name)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("ID:").size(11.5).color(TEXT_MUTED));
@@ -2074,12 +2120,21 @@ impl VeyronixApp {
 
                 ui.add_space(12.0);
 
-                ui.label(
-                    RichText::new("PERMISSÕES DESTA SESSÃO")
-                        .size(10.5)
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PERMISSÕES DESTA SESSÃO")
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Expira em {rem_secs}s"))
+                                .size(10.5)
+                                .color(ACCENT_BLUE_TEXT),
+                        );
+                    });
+                });
                 ui.add_space(6.0);
 
                 egui::Frame::NONE
@@ -2270,6 +2325,28 @@ impl VeyronixApp {
             AccessLevel::Normal => "Acesso Normal",
             AccessLevel::Denied => "Negado",
         };
+        let p = sess.permissions;
+        let mut perm_tags = Vec::new();
+        if p.allow_control {
+            perm_tags.push("Controle");
+        }
+        if p.allow_audio {
+            perm_tags.push("Som");
+        }
+        if p.allow_clipboard {
+            perm_tags.push("Clipboard");
+        }
+        if p.allow_file_transfer {
+            perm_tags.push("Arquivos");
+        }
+        if p.allow_window_mgmt {
+            perm_tags.push("Janelas");
+        }
+        let perms_summary = if perm_tags.is_empty() {
+            "Somente visualização".to_string()
+        } else {
+            perm_tags.join(", ")
+        };
         let mut disconnect_clicked = false;
         egui::TopBottomPanel::bottom("veyronix_host_session_bar")
             .frame(
@@ -2283,8 +2360,12 @@ impl VeyronixApp {
                     ui.label(RichText::new("●").color(STATUS_ONLINE));
                     ui.label(
                         RichText::new(format!(
-                            "Acesso ativo neste PC: {} (ID {} · IP {}) · {}",
-                            sess.device_name, sess.veyronix_id, sess.remote_ip, level_txt
+                            "Acesso ativo neste PC: {} (ID {} · IP {}) · {} [{}]",
+                            sess.device_name,
+                            sess.veyronix_id,
+                            sess.remote_ip,
+                            level_txt,
+                            perms_summary
                         ))
                         .size(12.5)
                         .strong()
@@ -2358,9 +2439,59 @@ impl VeyronixApp {
                                     "Desconectar",
                                     DANGER_DARK,
                                     DANGER_RED,
-                                    Vec2::new(120.0, 28.0),
+                                    Vec2::new(118.0, 28.0),
                                 ) {
+                                    if self.remote_fullscreen {
+                                        self.remote_fullscreen = false;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                            false,
+                                        ));
+                                    }
+                                    self.remote_mouse_down = [false; 3];
                                     let _ = self.tx.send(UiCommand::Disconnect);
+                                }
+                                if icon_action_button(
+                                    ui,
+                                    &self.icons,
+                                    IconId::Widget,
+                                    if self.remote_fullscreen {
+                                        "Janela"
+                                    } else {
+                                        "Tela Cheia"
+                                    },
+                                    if self.remote_fullscreen {
+                                        ACCENT_BLUE
+                                    } else {
+                                        BG_CARD_INNER
+                                    },
+                                    NAV_ACTIVE_BG,
+                                    Vec2::new(102.0, 28.0),
+                                ) {
+                                    self.remote_fullscreen = !self.remote_fullscreen;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                        self.remote_fullscreen,
+                                    ));
+                                }
+                                let zoom_lbl = format!("{:.1}x", self.remote_zoom);
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(52.0, 28.0),
+                                        egui::Button::new(
+                                            RichText::new(zoom_lbl)
+                                                .size(12.0)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(BG_CARD_INNER),
+                                    )
+                                    .clicked()
+                                {
+                                    self.remote_zoom = if self.remote_zoom < 1.4 {
+                                        1.5
+                                    } else if self.remote_zoom < 1.9 {
+                                        2.0
+                                    } else {
+                                        1.0
+                                    };
                                 }
                                 if icon_action_button(
                                     ui,
@@ -2369,7 +2500,7 @@ impl VeyronixApp {
                                     "Clipboard",
                                     BG_CARD_INNER,
                                     NAV_ACTIVE_BG,
-                                    Vec2::new(104.0, 28.0),
+                                    Vec2::new(100.0, 28.0),
                                 ) {
                                     let _ = self.tx.send(UiCommand::SyncClipboard);
                                 }
@@ -2384,7 +2515,7 @@ impl VeyronixApp {
                                         BG_CARD_INNER
                                     },
                                     NAV_ACTIVE_BG,
-                                    Vec2::new(96.0, 28.0),
+                                    Vec2::new(92.0, 28.0),
                                 ) {
                                     self.show_send_file_bar = !self.show_send_file_bar;
                                 }
@@ -2443,95 +2574,218 @@ impl VeyronixApp {
                         egui::TextureOptions::LINEAR,
                     ));
                     let avail = ui.available_size();
-                    let resp = ui.add(
-                        egui::Image::new((tex.id(), avail)).sense(Sense::click_and_drag()),
-                    );
-                    if let Some(pos) = resp.hover_pos() {
-                        let rect = resp.rect;
-                        let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                        let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseMove {
-                                norm_x: nx,
-                                norm_y: ny,
-                            },
-                        ));
-                    }
-                    if resp.clicked() {
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseButton {
-                                button: MouseBtn::Left,
-                                pressed: true,
-                            },
-                        ));
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseButton {
-                                button: MouseBtn::Left,
-                                pressed: false,
-                            },
-                        ));
-                    }
-                    if resp.secondary_clicked() {
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseButton {
-                                button: MouseBtn::Right,
-                                pressed: true,
-                            },
-                        ));
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseButton {
-                                button: MouseBtn::Right,
-                                pressed: false,
-                            },
-                        ));
-                    }
-                    if resp.middle_clicked() {
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseButton {
-                                button: MouseBtn::Middle,
-                                pressed: true,
-                            },
-                        ));
-                        let _ = self.tx.send(UiCommand::SendInput(
-                            RemoteInputEvent::MouseButton {
-                                button: MouseBtn::Middle,
-                                pressed: false,
-                            },
-                        ));
-                    }
+                    let fw = (frame.width.max(1)) as f32;
+                    let fh = (frame.height.max(1)) as f32;
+                    let base_scale = (avail.x / fw).min(avail.y / fh).max(0.05);
+                    let draw_size =
+                        Vec2::new(fw * base_scale, fh * base_scale) * self.remote_zoom;
 
-                    // Forward mouse wheel & keyboard events to the remote host
-                    let events = ctx.input(|i| i.events.clone());
-                    for ev in events {
-                        match ev {
-                            egui::Event::MouseWheel { delta, .. } if resp.hovered() => {
-                                let dx = delta.x.round() as i32;
-                                let dy = delta.y.round() as i32;
-                                if dx != 0 || dy != 0 {
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (outer_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(avail.x.max(draw_size.x), avail.y.max(draw_size.y)),
+                                Sense::hover(),
+                            );
+                            let img_rect = Rect::from_center_size(outer_rect.center(), draw_size);
+                            ui.painter().rect_filled(outer_rect, 6.0, Color32::BLACK);
+                            ui.painter().image(
+                                tex.id(),
+                                img_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            let resp = ui.interact(
+                                img_rect,
+                                egui::Id::new("veyronix_remote_canvas"),
+                                Sense::click_and_drag(),
+                            );
+
+                            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                if resp.hovered() || self.remote_mouse_down.iter().any(|&b| b) {
+                                    let nx = ((pos.x - img_rect.min.x) / img_rect.width())
+                                        .clamp(0.0, 1.0);
+                                    let ny = ((pos.y - img_rect.min.y) / img_rect.height())
+                                        .clamp(0.0, 1.0);
                                     let _ = self.tx.send(UiCommand::SendInput(
-                                        RemoteInputEvent::MouseScroll {
-                                            delta_x: dx.signum(),
-                                            delta_y: dy.signum(),
+                                        RemoteInputEvent::MouseMove {
+                                            norm_x: nx,
+                                            norm_y: ny,
                                         },
                                     ));
                                 }
                             }
-                            egui::Event::Key {
-                                key,
-                                pressed,
-                                repeat: false,
-                                ..
-                            } if !self.show_send_file_bar => {
-                                let _ = self.tx.send(UiCommand::SendInput(
-                                    RemoteInputEvent::Key {
-                                        key_name: format!("{key:?}"),
-                                        pressed,
-                                    },
-                                ));
+
+                            // Track real button press/release transitions so click-and-drag works!
+                            let (p_down, s_down, m_down) = ctx.input(|i| {
+                                (
+                                    i.pointer.primary_down(),
+                                    i.pointer.secondary_down(),
+                                    i.pointer.middle_down(),
+                                )
+                            });
+                            for (idx, (now_down, btn)) in [
+                                (p_down, MouseBtn::Left),
+                                (s_down, MouseBtn::Right),
+                                (m_down, MouseBtn::Middle),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let prev = self.remote_mouse_down[idx];
+                                if now_down && !prev && resp.hovered() {
+                                    self.remote_mouse_down[idx] = true;
+                                    let _ = self.tx.send(UiCommand::SendInput(
+                                        RemoteInputEvent::MouseButton {
+                                            button: btn,
+                                            pressed: true,
+                                        },
+                                    ));
+                                } else if !now_down && prev {
+                                    self.remote_mouse_down[idx] = false;
+                                    let _ = self.tx.send(UiCommand::SendInput(
+                                        RemoteInputEvent::MouseButton {
+                                            button: btn,
+                                            pressed: false,
+                                        },
+                                    ));
+                                }
                             }
-                            _ => {}
-                        }
-                    }
+
+                            // Forward mouse wheel & full text/special keyboard events to the remote host
+                            let events = ctx.input(|i| i.events.clone());
+                            for ev in events {
+                                match ev {
+                                    egui::Event::MouseWheel { delta, .. } if resp.hovered() => {
+                                        let dx = delta.x.round() as i32;
+                                        let dy = delta.y.round() as i32;
+                                        if dx != 0 || dy != 0 {
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::MouseScroll {
+                                                    delta_x: dx.signum(),
+                                                    delta_y: dy.signum(),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    egui::Event::Text(txt) if !self.show_send_file_bar => {
+                                        for ch in txt.chars() {
+                                            if ch.is_control() {
+                                                continue;
+                                            }
+                                            let k = if ch == ' ' {
+                                                "Space".to_string()
+                                            } else {
+                                                ch.to_string()
+                                            };
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: k.clone(),
+                                                    pressed: true,
+                                                },
+                                            ));
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: k,
+                                                    pressed: false,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    egui::Event::Paste(txt) if !self.show_send_file_bar => {
+                                        for ch in txt.chars() {
+                                            let k = match ch {
+                                                '\n' => "Enter".to_string(),
+                                                '\t' => "Tab".to_string(),
+                                                ' ' => "Space".to_string(),
+                                                c if !c.is_control() => c.to_string(),
+                                                _ => continue,
+                                            };
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: k.clone(),
+                                                    pressed: true,
+                                                },
+                                            ));
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: k,
+                                                    pressed: false,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    egui::Event::Key {
+                                        key,
+                                        pressed,
+                                        repeat: false,
+                                        modifiers,
+                                        ..
+                                    } if !self.show_send_file_bar => {
+                                        let key_str = format!("{key:?}");
+                                        let is_printable = (key_str.len() == 1
+                                            || key_str.starts_with("Num")
+                                            || matches!(
+                                                key,
+                                                egui::Key::Space
+                                                    | egui::Key::Minus
+                                                    | egui::Key::Plus
+                                                    | egui::Key::Equals
+                                                    | egui::Key::Comma
+                                                    | egui::Key::Period
+                                                    | egui::Key::Slash
+                                                    | egui::Key::Semicolon
+                                                    | egui::Key::Quote
+                                                    | egui::Key::OpenBracket
+                                                    | egui::Key::CloseBracket
+                                                    | egui::Key::Backslash
+                                                    | egui::Key::Backtick
+                                            ))
+                                            && !modifiers.ctrl
+                                            && !modifiers.alt
+                                            && !modifiers.command;
+                                        // Printable chars without Ctrl/Alt are already handled accurately by Event::Text
+                                        if is_printable {
+                                            continue;
+                                        }
+                                        if pressed && (modifiers.ctrl || modifiers.command) {
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: "Control".into(),
+                                                    pressed: true,
+                                                },
+                                            ));
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: key_str.clone(),
+                                                    pressed: true,
+                                                },
+                                            ));
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: key_str,
+                                                    pressed: false,
+                                                },
+                                            ));
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: "Control".into(),
+                                                    pressed: false,
+                                                },
+                                            ));
+                                        } else {
+                                            let _ = self.tx.send(UiCommand::SendInput(
+                                                RemoteInputEvent::Key {
+                                                    key_name: key_str,
+                                                    pressed,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label(
@@ -2942,9 +3196,18 @@ fn blue_link_button(ui: &mut egui::Ui, text: &str) -> bool {
     resp.clicked()
 }
 
-fn window_ctrl_button(ui: &mut egui::Ui, sym: &str, is_close: bool) -> egui::Response {
+#[derive(Clone, Copy)]
+enum WinCtrl {
+    Minimize,
+    Maximize(bool),
+    Close,
+}
+
+fn window_ctrl_button(ui: &mut egui::Ui, kind: WinCtrl) -> egui::Response {
+    let is_close = matches!(kind, WinCtrl::Close);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 26.0), Sense::click());
     if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let bg = if is_close {
             Color32::from_rgb(200, 45, 55)
         } else {
@@ -2957,13 +3220,36 @@ fn window_ctrl_button(ui: &mut egui::Ui, sym: &str, is_close: bool) -> egui::Res
     } else {
         TEXT_SECONDARY
     };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        sym,
-        egui::FontId::proportional(13.0),
-        fg,
-    );
+    let stroke = Stroke::new(1.35_f32, fg);
+    let c = rect.center();
+    match kind {
+        WinCtrl::Minimize => {
+            ui.painter()
+                .line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], stroke);
+        }
+        WinCtrl::Maximize(is_max) => {
+            if is_max {
+                let back = Rect::from_center_size(Pos2::new(c.x + 1.5, c.y - 1.5), Vec2::new(7.5, 7.5));
+                let front = Rect::from_center_size(Pos2::new(c.x - 1.5, c.y + 1.5), Vec2::new(7.5, 7.5));
+                ui.painter().rect_stroke(back, 1.0, stroke, egui::StrokeKind::Inside);
+                ui.painter().rect_filled(front, 1.0, BG_MAIN);
+                ui.painter().rect_stroke(front, 1.0, stroke, egui::StrokeKind::Inside);
+            } else {
+                let sq = Rect::from_center_size(c, Vec2::new(9.5, 9.5));
+                ui.painter().rect_stroke(sq, 1.2, stroke, egui::StrokeKind::Inside);
+            }
+        }
+        WinCtrl::Close => {
+            ui.painter().line_segment(
+                [Pos2::new(c.x - 4.5, c.y - 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [Pos2::new(c.x + 4.5, c.y - 4.5), Pos2::new(c.x - 4.5, c.y + 4.5)],
+                stroke,
+            );
+        }
+    }
     resp
 }
 

@@ -30,8 +30,6 @@ chacha20poly1305 = "0.10"
 blake3 = { version = "1.6", features = ["pure"] }
 rand = "0.8"
 argon2 = "0.5"
-zstd = "0.13"
-bytes = "1.9"
 clap = { version = "4.5", features = ["derive"] }
 directories = "6.0"
 hex = "0.4"

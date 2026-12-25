@@ -246,6 +246,53 @@ impl SessionCipher {
             .decrypt(nonce, ciphertext)
             .map_err(|e| anyhow!("decrypt error: {e}"))
     }
+
+    pub fn split(self) -> (SendCipher, RecvCipher) {
+        (
+            SendCipher {
+                cipher: self.cipher.clone(),
+                counter: self.send_counter,
+            },
+            RecvCipher {
+                cipher: self.cipher,
+                counter: self.recv_counter,
+            },
+        )
+    }
+}
+
+pub struct SendCipher {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+impl SendCipher {
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&self.counter.to_le_bytes());
+        self.counter += 1;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        self.cipher
+            .encrypt(nonce, plaintext)
+            .map_err(|e| anyhow!("encrypt error: {e}"))
+    }
+}
+
+pub struct RecvCipher {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+impl RecvCipher {
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&self.counter.to_le_bytes());
+        self.counter += 1;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        self.cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|e| anyhow!("decrypt error: {e}"))
+    }
 }
 
 /// Encrypted application-layer wire messages.

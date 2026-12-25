@@ -8,8 +8,7 @@ use tracing::{error, info, warn};
 use veyronix_media::{FrameDecoder, FrameEncoder};
 use veyronix_net::EncryptedStream;
 use veyronix_platform::{
-    create_default_capturer, create_default_injector, current_platform_name, get_clipboard_text,
-    set_clipboard_text,
+    create_default_session_io, current_platform_name, get_clipboard_text, set_clipboard_text,
 };
 use veyronix_proto::{
     hash_password, verify_password, AccessLevel, DiscoveryBeacon, NodeIdentity, RemoteInputEvent,
@@ -92,6 +91,7 @@ pub struct SharedAppState {
     pub connection_notices: Vec<ConnectionNotice>,
     pub active_host_session: Option<ActiveHostSession>,
     pub host_disconnect_tx: Option<oneshot::Sender<()>>,
+    pub connecting_target: Option<String>,
     pub active_peer_label: Option<String>,
     pub active_peer_id: Option<String>,
     pub active_access_level: Option<AccessLevel>,
@@ -117,6 +117,7 @@ impl SharedAppState {
             connection_notices: Vec::new(),
             active_host_session: None,
             host_disconnect_tx: None,
+            connecting_target: None,
             active_peer_label: None,
             active_peer_id: None,
             active_access_level: None,
@@ -181,14 +182,15 @@ impl SharedAppState {
             if !c.trusted_auto_accept {
                 continue;
             }
-            let id_match = c
-                .veyronix_id
-                .as_deref()
-                .map(|id| id.chars().filter(|ch| ch.is_ascii_digit()).collect::<String>())
-                == Some(clean_peer.clone());
-            let target_digits: String = c.target.chars().filter(|ch| ch.is_ascii_digit()).collect();
-            let target_id_match = target_digits == clean_peer && !clean_peer.is_empty();
-            let ip_part = c.target.split(':').next().unwrap_or("");
+            let id_match = !clean_peer.is_empty()
+                && c.veyronix_id
+                    .as_deref()
+                    .map(|id| id.chars().filter(|ch| ch.is_ascii_digit()).collect::<String>())
+                    == Some(clean_peer.clone());
+            let target_id_match = !clean_peer.is_empty()
+                && PersistedData::extract_pure_veyronix_id(&c.target).as_deref()
+                    == Some(clean_peer.as_str());
+            let ip_part = c.target.split(':').next().unwrap_or("").trim();
             let ip_match = !ip_part.is_empty() && ip_part == remote_ip;
             if id_match || target_id_match || ip_match {
                 return Some(c.name.clone());
@@ -347,7 +349,9 @@ pub async fn run_host_listener(state: Arc<Mutex<SharedAppState>>) {
         }
     };
 
-    if !relay_server.is_empty() {
+    // Always spawn relay standby watcher so configuring Relay in Settings takes effect immediately
+    {
+        let _ = relay_server;
         let st_relay = state.clone();
         let id_relay = identity.clone();
         tokio::spawn(async move {
@@ -361,7 +365,7 @@ pub async fn run_host_listener(state: Arc<Mutex<SharedAppState>>) {
                     .trim()
                     .to_string();
                 if current_relay.is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     continue;
                 }
                 match veyronix_net::wait_for_relay_peer(&current_relay, &id_relay.veyronix_id).await
@@ -608,8 +612,45 @@ pub async fn handle_incoming_peer(
         enc.peer_hello.veyronix_id, access_level
     );
 
-    let mut capturer = create_default_capturer().ok();
-    let mut injector = create_default_injector().ok();
+    let (mut capturer, mut injector) = create_default_session_io();
+    if capturer.is_some() {
+        info!(
+            "screen capturer + input injector initialized ({})",
+            current_platform_name()
+        );
+    } else {
+        warn!("screen capturer unavailable ({})", current_platform_name());
+    }
+
+    // Split into independent cancel-safe reader & writer halves!
+    let (mut reader, mut writer) = enc.into_split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WireMessage>();
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if writer.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Result<WireMessage>>();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match reader.recv().await {
+                Ok(m) => {
+                    if in_tx.send(Ok(m)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = in_tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
     let mut encoder = FrameEncoder::new(3);
     let mut last_w = 1920u32;
     let mut last_h = 1080u32;
@@ -617,10 +658,11 @@ pub async fn handle_incoming_peer(
         std::collections::HashMap::new();
 
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(66));
+    let mut session_err: Option<anyhow::Error> = None;
     loop {
         tokio::select! {
             _ = &mut disc_rx => {
-                let _ = enc.send(&WireMessage::Disconnect("Encerrado pelo host".into())).await;
+                let _ = out_tx.send(WireMessage::Disconnect("Encerrado pelo host".into()));
                 break;
             }
             _ = tick.tick() => {
@@ -629,19 +671,21 @@ pub async fn handle_incoming_peer(
                         last_w = frame.width;
                         last_h = frame.height;
                         if let Ok((is_kf, payload)) = encoder.encode(frame.width, frame.height, &frame.rgba) {
-                            enc.send(&WireMessage::VideoFrame {
+                            if out_tx.send(WireMessage::VideoFrame {
                                 width: frame.width,
                                 height: frame.height,
                                 is_keyframe: is_kf,
                                 payload,
-                            }).await?;
+                            }).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
             }
-            msg = enc.recv() => {
-                match msg? {
-                    WireMessage::InputEvent(ev) if granted_perms.allow_control => {
+            Some(msg_res) = in_rx.recv() => {
+                match msg_res {
+                    Ok(WireMessage::InputEvent(ev)) if granted_perms.allow_control => {
                         if !granted_perms.allow_window_mgmt && is_window_mgmt_event(&ev) {
                             continue;
                         }
@@ -649,17 +693,17 @@ pub async fn handle_incoming_peer(
                             let _ = inj.inject(&ev, last_w, last_h);
                         }
                     }
-                    WireMessage::ClipboardText(txt) if granted_perms.allow_clipboard => {
+                    Ok(WireMessage::ClipboardText(txt)) if granted_perms.allow_clipboard => {
                         let _ = set_clipboard_text(&txt);
                     }
-                    WireMessage::FileChunk {
+                    Ok(WireMessage::FileChunk {
                         transfer_id,
                         file_name,
                         total_size: _,
                         offset,
                         data,
                         eof,
-                    } if granted_perms.allow_file_transfer => {
+                    }) if granted_perms.allow_file_transfer => {
                         use std::io::{Seek, SeekFrom, Write};
                         let safe_name = sanitize_filename(&file_name);
                         let target_path = active_files.entry(transfer_id).or_insert_with(|| {
@@ -691,22 +735,32 @@ pub async fn handle_incoming_peer(
                             s.status_message = msg;
                         }
                     }
-                    WireMessage::AudioChunk { .. } if granted_perms.allow_audio => {
-                        // Audio stream frame accepted under granted allow_audio permission.
+                    Ok(WireMessage::AudioChunk { .. }) if granted_perms.allow_audio => {}
+                    Ok(WireMessage::Ping(ts)) => {
+                        let _ = out_tx.send(WireMessage::Pong(ts));
                     }
-                    WireMessage::Ping(ts) => {
-                        enc.send(&WireMessage::Pong(ts)).await?;
+                    Ok(WireMessage::Disconnect(_)) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        session_err = Some(e);
+                        break;
                     }
-                    WireMessage::Disconnect(_) => break,
-                    _ => {}
                 }
             }
+            else => break,
         }
     }
+
+    drop(out_tx);
+    reader_task.abort();
+    let _ = writer_task.await;
 
     let mut s = state.lock().unwrap();
     s.active_host_session = None;
     s.host_disconnect_tx = None;
+    if let Some(e) = session_err {
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -728,9 +782,18 @@ pub async fn run_client_controller(
             let (identity, perms, dev_name, resolved, relay_server, clean_digits) = {
                 let mut s = state.lock().unwrap();
                 let res = s.resolve_target(&target);
-                let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
+                let digits = PersistedData::extract_pure_veyronix_id(&target)
+                    .or_else(|| {
+                        s.persisted
+                            .contacts
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(target.trim()))
+                            .and_then(|c| c.veyronix_id.clone())
+                    })
+                    .unwrap_or_default();
                 let relay = s.persisted.settings.relay_server.trim().to_string();
-                s.status_message = format!("Aguardando aprovação em {res}...");
+                s.connecting_target = Some(res.clone());
+                s.status_message = format!("Conectando a {res}...");
                 s.file_transfer_status = None;
                 (
                     s.identity.clone(),
@@ -742,36 +805,55 @@ pub async fn run_client_controller(
                 )
             };
 
-            let direct_res = EncryptedStream::connect(
-                &resolved,
-                &identity,
-                dev_name.clone(),
-                current_platform_name().to_string(),
-            )
-            .await;
+            let connect_fut = async {
+                let direct_res = EncryptedStream::connect(
+                    &resolved,
+                    &identity,
+                    dev_name.clone(),
+                    current_platform_name().to_string(),
+                )
+                .await;
 
-            let conn_res = match direct_res {
-                Ok(enc) => Ok((enc, resolved.clone())),
-                Err(direct_err) => {
-                    if !relay_server.is_empty() && clean_digits.len() == 9 {
-                        state.lock().unwrap().status_message = format!(
-                            "Conectando via Relay ({relay_server}) ao ID {}...",
-                            format_veyronix_id(&clean_digits)
-                        );
-                        EncryptedStream::connect_via_relay(
-                            &relay_server,
-                            &clean_digits,
-                            &identity,
-                            dev_name,
-                            current_platform_name().to_string(),
-                        )
-                        .await
-                        .map(|enc| (enc, format!("relay:{clean_digits}")))
-                        .map_err(|re| anyhow::anyhow!("Direto: {direct_err} | Relay: {re}"))
-                    } else {
-                        Err(direct_err)
+                match direct_res {
+                    Ok(enc) => Ok((enc, resolved.clone())),
+                    Err(direct_err) => {
+                        if !relay_server.is_empty() && clean_digits.len() == 9 {
+                            state.lock().unwrap().status_message = format!(
+                                "Conectando via Relay ({relay_server}) ao ID {}...",
+                                format_veyronix_id(&clean_digits)
+                            );
+                            EncryptedStream::connect_via_relay(
+                                &relay_server,
+                                &clean_digits,
+                                &identity,
+                                dev_name,
+                                current_platform_name().to_string(),
+                            )
+                            .await
+                            .map(|enc| (enc, format!("relay:{clean_digits}")))
+                            .map_err(|re| anyhow::anyhow!("Direto: {direct_err} | Relay: {re}"))
+                        } else {
+                            Err(direct_err)
+                        }
                     }
                 }
+            };
+
+            let conn_res = tokio::select! {
+                res = connect_fut => Some(res),
+                cmd_opt = rx.recv() => {
+                    if let Some(UiCommand::Disconnect) = cmd_opt {
+                        let mut s = state.lock().unwrap();
+                        s.connecting_target = None;
+                        s.status_message = "Conexão cancelada.".into();
+                    }
+                    None
+                }
+            };
+
+            let Some(conn_res) = conn_res else {
+                state.lock().unwrap().connecting_target = None;
+                continue;
             };
 
             match conn_res {
@@ -779,8 +861,9 @@ pub async fn run_client_controller(
                     // Verify or pin Ed25519 public key for saved contacts to prevent MITM
                     let pin_check = {
                         let mut s = state.lock().unwrap();
-                        s.persisted.verify_or_pin_contact_key(
+                        s.persisted.verify_or_pin_contact_key_with_target(
                             &enc.peer_hello.veyronix_id,
+                            Some(&connected_via),
                             enc.peer_hello.ed25519_pubkey,
                         )
                     };
@@ -788,17 +871,46 @@ pub async fn run_client_controller(
                         let _ = enc
                             .send(&WireMessage::Disconnect("Chave Ed25519 divergente".into()))
                             .await;
-                        state.lock().unwrap().status_message = alert;
+                        let mut s = state.lock().unwrap();
+                        s.connecting_target = None;
+                        s.status_message = alert;
                         continue;
                     }
 
+                    state.lock().unwrap().status_message =
+                        format!("Aguardando aprovação em {connected_via}...");
                     let _ = enc
                         .send(&WireMessage::AuthRequest {
                             password,
                             requested_permissions: perms,
                         })
                         .await;
-                    match enc.recv().await {
+
+                    let auth_res = tokio::select! {
+                        r = tokio::time::timeout(std::time::Duration::from_secs(65), enc.recv()) => {
+                            match r {
+                                Ok(inner) => Some(inner),
+                                Err(_) => Some(Err(anyhow::anyhow!("tempo esgotado aguardando aprovação"))),
+                            }
+                        }
+                        cmd_opt = rx.recv() => {
+                            if let Some(UiCommand::Disconnect) = cmd_opt {
+                                let _ = enc.send(&WireMessage::Disconnect("Cancelado pelo cliente".into())).await;
+                                let mut s = state.lock().unwrap();
+                                s.connecting_target = None;
+                                s.status_message = "Solicitação cancelada.".into();
+                            }
+                            None
+                        }
+                    };
+
+                    let Some(auth_res) = auth_res else {
+                        state.lock().unwrap().connecting_target = None;
+                        continue;
+                    };
+                    state.lock().unwrap().connecting_target = None;
+
+                    match auth_res {
                         Ok(WireMessage::AuthResponse {
                             accepted: true,
                             access_level,
@@ -821,6 +933,33 @@ pub async fn run_client_controller(
                                 s.status_message =
                                     format!("Conectado a {connected_via} ({access_level:?})");
                             }
+                            let (mut reader, mut writer) = enc.into_split();
+                            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WireMessage>();
+                            let writer_task = tokio::spawn(async move {
+                                while let Some(msg) = out_rx.recv().await {
+                                    if writer.send(&msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            let (in_tx, mut in_rx) =
+                                mpsc::unbounded_channel::<Result<WireMessage>>();
+                            let reader_task = tokio::spawn(async move {
+                                loop {
+                                    match reader.recv().await {
+                                        Ok(m) => {
+                                            if in_tx.send(Ok(m)).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = in_tx.send(Err(e));
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+
                             let mut decoder = FrameDecoder::new();
                             let mut frames_count = 0u32;
                             let mut fps_timer = std::time::Instant::now();
@@ -829,15 +968,15 @@ pub async fn run_client_controller(
                                     Some(inner_cmd) = rx.recv() => {
                                         match inner_cmd {
                                             UiCommand::Disconnect => {
-                                                let _ = enc.send(&WireMessage::Disconnect("Sessão encerrada pelo usuário".into())).await;
+                                                let _ = out_tx.send(WireMessage::Disconnect("Sessão encerrada pelo usuário".into()));
                                                 break;
                                             }
                                             UiCommand::SendInput(ev) => {
-                                                let _ = enc.send(&WireMessage::InputEvent(ev)).await;
+                                                let _ = out_tx.send(WireMessage::InputEvent(ev));
                                             }
                                             UiCommand::SyncClipboard => {
                                                 if let Some(txt) = get_clipboard_text() {
-                                                    let _ = enc.send(&WireMessage::ClipboardText(txt)).await;
+                                                    let _ = out_tx.send(WireMessage::ClipboardText(txt));
                                                 }
                                             }
                                             UiCommand::SendFile(path) => {
@@ -853,23 +992,21 @@ pub async fn run_client_controller(
                                                         const CHUNK_SIZE: usize = 64 * 1024;
                                                         let total = bytes.len();
                                                         if total == 0 {
-                                                            let _ = enc
-                                                                .send(&WireMessage::FileChunk {
-                                                                    transfer_id: file_id,
-                                                                    file_name: fname.clone(),
-                                                                    total_size: 0,
-                                                                    offset: 0,
-                                                                    data: Vec::new(),
-                                                                    eof: true,
-                                                                })
-                                                                .await;
+                                                            let _ = out_tx.send(WireMessage::FileChunk {
+                                                                transfer_id: file_id,
+                                                                file_name: fname.clone(),
+                                                                total_size: 0,
+                                                                offset: 0,
+                                                                data: Vec::new(),
+                                                                eof: true,
+                                                            });
                                                         } else {
                                                             let mut offset = 0usize;
                                                             while offset < total {
                                                                 let end = (offset + CHUNK_SIZE).min(total);
                                                                 let eof = end == total;
-                                                                if enc
-                                                                    .send(&WireMessage::FileChunk {
+                                                                if out_tx
+                                                                    .send(WireMessage::FileChunk {
                                                                         transfer_id: file_id,
                                                                         file_name: fname.clone(),
                                                                         total_size: total as u64,
@@ -877,7 +1014,6 @@ pub async fn run_client_controller(
                                                                         data: bytes[offset..end].to_vec(),
                                                                         eof,
                                                                     })
-                                                                    .await
                                                                     .is_err()
                                                                 {
                                                                     break;
@@ -897,7 +1033,7 @@ pub async fn run_client_controller(
                                             UiCommand::Connect { .. } => break,
                                         }
                                     }
-                                    msg = enc.recv() => {
+                                    Some(msg) = in_rx.recv() => {
                                         match msg {
                                             Ok(WireMessage::VideoFrame { width, height, is_keyframe, payload }) => {
                                                 if let Ok(rgba) = decoder.decode(width, height, is_keyframe, &payload) {
@@ -927,8 +1063,12 @@ pub async fn run_client_controller(
                                             _ => {}
                                         }
                                     }
+                                    else => break,
                                 }
                             }
+                            drop(out_tx);
+                            reader_task.abort();
+                            let _ = writer_task.await;
                             let mut s = state.lock().unwrap();
                             s.active_peer_label = None;
                             s.active_peer_id = None;
@@ -951,6 +1091,7 @@ pub async fn run_client_controller(
                 }
                 Err(e) => {
                     let mut s = state.lock().unwrap();
+                    s.connecting_target = None;
                     s.status_message = format!("Falha ao conectar em {resolved}: {e}");
                 }
             }
@@ -1341,5 +1482,30 @@ mod tests {
             .verify_or_pin_contact_key(&peer.veyronix_id, attacker_pk)
             .unwrap_err();
         assert!(err.contains("ALERTA DE SEGURANÇA"));
+
+        // Regression test: IP:port with 9 digits ("10.0.0.1:7070" -> "100017070")
+        // MUST NOT be treated as a 9-digit Veyronix ID!
+        assert_eq!(PersistedData::extract_pure_veyronix_id("10.0.0.1:7070"), None);
+        assert_eq!(
+            PersistedData::extract_pure_veyronix_id("140 413 488"),
+            Some("140413488".to_string())
+        );
+
+        // IP-based contact pins key via connected_target and detects MITM
+        data.add_contact(
+            "NAS-LOCAL".into(),
+            "192.168.1.50:7070".into(),
+            "LAN".into(),
+            String::new(),
+            false,
+        );
+        let nas = NodeIdentity::generate();
+        let nas_pk = nas.signing_key.verifying_key().to_bytes();
+        assert!(data
+            .verify_or_pin_contact_key_with_target(&nas.veyronix_id, Some("192.168.1.50:7070"), nas_pk)
+            .is_ok());
+        assert!(data
+            .verify_or_pin_contact_key_with_target(&nas.veyronix_id, Some("192.168.1.50:7070"), attacker_pk)
+            .is_err());
     }
 }

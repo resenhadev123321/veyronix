@@ -227,17 +227,22 @@ pub mod linux_impl {
     }
 
     pub fn key_name_to_x11_keysym(name: &str) -> Option<u32> {
-        let lower = name.trim();
-        if lower.len() == 1 {
-            let ch = lower.chars().next()?;
-            if ch.is_ascii_alphabetic() {
-                return Some(ch.to_ascii_lowercase() as u32);
+        let k = name;
+        if k == " " {
+            return Some(0x0020);
+        }
+        let trimmed = k.trim();
+        let mut chars = trimmed.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            let cp = ch as u32;
+            if (0x20..=0x7e).contains(&cp) || (0xa0..=0xff).contains(&cp) {
+                return Some(cp);
             }
-            if ch.is_ascii_digit() {
-                return Some(ch as u32);
+            if cp > 0xff {
+                return Some(0x0100_0000 | cp);
             }
         }
-        if let Some(d) = lower.strip_prefix("Num") {
+        if let Some(d) = trimmed.strip_prefix("Num") {
             if d.len() == 1 {
                 let ch = d.chars().next()?;
                 if ch.is_ascii_digit() {
@@ -245,7 +250,7 @@ pub mod linux_impl {
                 }
             }
         }
-        match lower {
+        match trimmed {
             "Enter" | "Return" => Some(0xff0d),
             "Escape" => Some(0xff1b),
             "Backspace" => Some(0xff08),
@@ -303,6 +308,403 @@ pub mod linux_impl {
             "Tab" => Some(23),
             "Space" => Some(65),
             _ => None,
+        }
+    }
+
+    const WAYLAND_PORTAL_PY: &str = r#"
+import os, sys, struct, time, threading
+import gi
+gi.require_version('Gst', '1.0')
+from gi.repository import Gio, GLib, Gst
+
+Gst.init(None)
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+sender = bus.get_unique_name().lstrip(':').replace('.', '_')
+counter = 0
+
+def next_token():
+    global counter
+    counter += 1
+    return f"veyronix_{os.getpid()}_{counter}"
+
+def call_and_wait(iface, method, make_params):
+    tok = next_token()
+    req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{tok}"
+    loop = GLib.MainLoop()
+    out = {}
+    def on_sig(conn, sender_name, obj_path, iface_name, sig, params):
+        code, results = params.unpack()
+        out['code'] = code
+        out['results'] = results
+        loop.quit()
+    sub = bus.signal_subscribe(
+        "org.freedesktop.portal.Desktop",
+        "org.freedesktop.portal.Request",
+        "Response",
+        req_path,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_sig,
+    )
+    GLib.timeout_add_seconds(60, loop.quit)
+    bus.call_sync(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        iface,
+        method,
+        make_params(tok),
+        GLib.VariantType("(o)"),
+        Gio.DBusCallFlags.NONE,
+        -1,
+        None,
+    )
+    if 'code' not in out:
+        loop.run()
+    bus.signal_unsubscribe(sub)
+    return out.get('code', 1), out.get('results', {})
+
+RD = "org.freedesktop.portal.RemoteDesktop"
+SC = "org.freedesktop.portal.ScreenCast"
+
+token_file = os.path.expanduser("~/.config/veyronix/wayland_remotedesktop.token")
+os.makedirs(os.path.dirname(token_file), exist_ok=True)
+initial_tok = None
+if os.path.exists(token_file):
+    try:
+        initial_tok = open(token_file, "r").read().strip() or None
+    except Exception:
+        pass
+
+def start_portal_session(restore_tok):
+    code, res = call_and_wait(
+        RD,
+        "CreateSession",
+        lambda tok: GLib.Variant("(a{sv})", ({
+            "handle_token": GLib.Variant("s", tok),
+            "session_handle_token": GLib.Variant("s", f"vey_{os.getpid()}_{counter}"),
+        },)),
+    )
+    if code != 0:
+        return code, None, {}
+    sh = res["session_handle"]
+
+    def make_select_devices(tok):
+        opts = {
+            "handle_token": GLib.Variant("s", tok),
+            "types": GLib.Variant("u", 1 | 2),  # keyboard (1) + pointer (2)
+            "persist_mode": GLib.Variant("u", 2),
+        }
+        if restore_tok:
+            opts["restore_token"] = GLib.Variant("s", restore_tok)
+        return GLib.Variant("(oa{sv})", (sh, opts))
+
+    code, _ = call_and_wait(RD, "SelectDevices", make_select_devices)
+    if code != 0:
+        return code, None, {}
+
+    code, _ = call_and_wait(
+        SC,
+        "SelectSources",
+        lambda tok: GLib.Variant("(oa{sv})", (sh, {
+            "handle_token": GLib.Variant("s", tok),
+            "types": GLib.Variant("u", 1),  # monitor
+            "multiple": GLib.Variant("b", False),
+            "cursor_mode": GLib.Variant("u", 2),
+        })),
+    )
+    if code != 0:
+        return code, None, {}
+
+    code, res = call_and_wait(
+        RD,
+        "Start",
+        lambda tok: GLib.Variant("(osa{sv})", (sh, "", {"handle_token": GLib.Variant("s", tok)})),
+    )
+    return code, sh, res
+
+code, session_handle, res = start_portal_session(initial_tok)
+if code != 0 and initial_tok:
+    try:
+        os.remove(token_file)
+    except Exception:
+        pass
+    code, session_handle, res = start_portal_session(None)
+
+if code != 0 or not session_handle:
+    sys.stderr.write(f"RemoteDesktop Start failed/cancelled: {code}\n")
+    sys.exit(5)
+
+if "restore_token" in res and res["restore_token"]:
+    try:
+        open(token_file, "w").write(str(res["restore_token"]))
+    except Exception:
+        pass
+
+streams = res.get("streams", [])
+if not streams:
+    sys.stderr.write("No streams returned\n")
+    sys.exit(6)
+
+node_id = int(streams[0][0])
+stream_props = streams[0][1] if len(streams[0]) > 1 else {}
+orig_size = stream_props.get("size", (1920, 1080))
+stream_w = float(orig_size[0]) if orig_size[0] else 1920.0
+stream_h = float(orig_size[1]) if orig_size[1] else 1080.0
+
+dbus_lock = threading.Lock()
+
+def input_worker():
+    for raw_line in sys.stdin:
+        parts = raw_line.strip().split()
+        if not parts:
+            continue
+        cmd = parts[0]
+        try:
+            with dbus_lock:
+                if cmd == "M" and len(parts) == 3:
+                    nx = max(0.0, min(1.0, float(parts[1])))
+                    ny = max(0.0, min(1.0, float(parts[2])))
+                    bus.call_sync(
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                        RD,
+                        "NotifyPointerMotionAbsolute",
+                        GLib.Variant("(oa{sv}udd)", (session_handle, {}, node_id, nx * stream_w, ny * stream_h)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                    )
+                elif cmd == "B" and len(parts) == 3:
+                    btn = int(parts[1])
+                    state = int(parts[2])
+                    bus.call_sync(
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                        RD,
+                        "NotifyPointerButton",
+                        GLib.Variant("(oa{sv}iu)", (session_handle, {}, btn, state)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                    )
+                elif cmd == "S" and len(parts) == 3:
+                    axis = int(parts[1])
+                    steps = int(parts[2])
+                    bus.call_sync(
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                        RD,
+                        "NotifyPointerAxisDiscrete",
+                        GLib.Variant("(oa{sv}ui)", (session_handle, {}, axis, steps)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                    )
+                elif cmd == "K" and len(parts) == 3:
+                    ks = int(parts[1])
+                    state = int(parts[2])
+                    bus.call_sync(
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                        RD,
+                        "NotifyKeyboardKeysym",
+                        GLib.Variant("(oa{sv}iu)", (session_handle, {}, ks, state)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                    )
+        except Exception as e:
+            sys.stderr.write(f"input err ({cmd}): {e}\n")
+
+t_in = threading.Thread(target=input_worker, daemon=True)
+t_in.start()
+
+reply_var, fd_list = bus.call_with_unix_fd_list_sync(
+    "org.freedesktop.portal.Desktop",
+    "/org/freedesktop/portal/desktop",
+    SC,
+    "OpenPipeWireRemote",
+    GLib.Variant("(oa{sv})", (session_handle, {})),
+    GLib.VariantType("(h)"),
+    Gio.DBusCallFlags.NONE,
+    -1,
+    None,
+    None,
+)
+fd_idx = reply_var.unpack()[0]
+pw_fd = fd_list.get(fd_idx)
+
+pipeline_str = (
+    f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true ! "
+    "videoconvert ! videoscale ! "
+    "video/x-raw,format=RGBA,width=1280,height=720 ! "
+    "appsink name=sink emit-signals=false max-buffers=1 drop=true sync=false"
+)
+pipeline = Gst.parse_launch(pipeline_str)
+sink = pipeline.get_by_name("sink")
+pipeline.set_state(Gst.State.PLAYING)
+
+out = sys.stdout.buffer
+while True:
+    sample = sink.emit("try-pull-sample", 500 * Gst.MSECOND)
+    if sample is None:
+        continue
+    buf = sample.get_buffer()
+    caps = sample.get_caps().get_structure(0)
+    w = caps.get_int("width")[1]
+    h = caps.get_int("height")[1]
+    ok, mapinfo = buf.map(Gst.MapFlags.READ)
+    if ok:
+        try:
+            data = mapinfo.data
+            out.write(struct.pack("<II", w, h))
+            out.write(data)
+            out.flush()
+        except BrokenPipeError:
+            break
+        finally:
+            buf.unmap(mapinfo)
+    time.sleep(0.05)
+
+pipeline.set_state(Gst.State.NULL)
+"#;
+
+    struct WaylandPortalProcess {
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+    }
+
+    impl Drop for WaylandPortalProcess {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    pub struct WaylandPortalCapturer {
+        _proc: std::sync::Arc<std::sync::Mutex<WaylandPortalProcess>>,
+        latest: std::sync::Arc<std::sync::Mutex<Option<CapturedFrame>>>,
+    }
+
+    pub struct WaylandPortalInjector {
+        proc: std::sync::Arc<std::sync::Mutex<WaylandPortalProcess>>,
+    }
+
+    impl WaylandPortalCapturer {
+        pub fn new_pair() -> Result<(Self, WaylandPortalInjector)> {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+
+            let mut child = Command::new("python3")
+                .args(["-u", "-c", WAYLAND_PORTAL_PY])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow!("failed to open Wayland portal stdin"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("failed to open Wayland portal stdout"))?;
+            let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let latest_bg = latest.clone();
+
+            std::thread::spawn(move || {
+                let mut hdr = [0u8; 8];
+                while stdout.read_exact(&mut hdr).is_ok() {
+                    let w = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                    let h = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                    if byte_len == 0 || byte_len > 32 * 1024 * 1024 {
+                        break;
+                    }
+                    let mut rgba = vec![0u8; byte_len];
+                    if stdout.read_exact(&mut rgba).is_err() {
+                        break;
+                    }
+                    *latest_bg.lock().unwrap() = Some(CapturedFrame {
+                        width: w,
+                        height: h,
+                        rgba,
+                    });
+                }
+            });
+
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(WaylandPortalProcess {
+                child,
+                stdin,
+            }));
+            Ok((
+                Self {
+                    _proc: shared.clone(),
+                    latest,
+                },
+                WaylandPortalInjector { proc: shared },
+            ))
+        }
+
+        pub fn new() -> Result<Self> {
+            Ok(Self::new_pair()?.0)
+        }
+    }
+
+    impl ScreenCapturer for WaylandPortalCapturer {
+        fn capture_rgba(&mut self) -> Result<CapturedFrame> {
+            if let Some(frame) = self.latest.lock().unwrap().take() {
+                return Ok(frame);
+            }
+            Err(anyhow!("waiting for Wayland PipeWire frame"))
+        }
+    }
+
+    impl InputInjector for WaylandPortalInjector {
+        fn inject(&mut self, event: &RemoteInputEvent, _w: u32, _h: u32) -> Result<()> {
+            use std::io::Write;
+            let line = match event {
+                RemoteInputEvent::MouseMove { norm_x, norm_y } => {
+                    format!("M {:.6} {:.6}\n", norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0))
+                }
+                RemoteInputEvent::MouseButton { button, pressed } => {
+                    let code = match button {
+                        MouseBtn::Left => 272,   // BTN_LEFT
+                        MouseBtn::Right => 273,  // BTN_RIGHT
+                        MouseBtn::Middle => 274, // BTN_MIDDLE
+                    };
+                    format!("B {} {}\n", code, if *pressed { 1 } else { 0 })
+                }
+                RemoteInputEvent::MouseScroll { delta_x, delta_y } => {
+                    let mut out = String::new();
+                    if *delta_y != 0 {
+                        out.push_str(&format!("S 0 {}\n", -(*delta_y)));
+                    }
+                    if *delta_x != 0 {
+                        out.push_str(&format!("S 1 {}\n", *delta_x));
+                    }
+                    out
+                }
+                RemoteInputEvent::Key { key_name, pressed } => {
+                    if let Some(ks) = key_name_to_x11_keysym(key_name) {
+                        format!("K {} {}\n", ks, if *pressed { 1 } else { 0 })
+                    } else {
+                        return Ok(());
+                    }
+                }
+            };
+            if !line.is_empty() {
+                if let Ok(mut guard) = self.proc.lock() {
+                    let _ = guard.stdin.write_all(line.as_bytes());
+                    let _ = guard.stdin.flush();
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -548,9 +950,34 @@ pub mod windows_impl {
     }
 }
 
+pub fn create_default_session_io(
+) -> (Option<Box<dyn ScreenCapturer>>, Option<Box<dyn InputInjector>>) {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+            || std::env::var("WAYLAND_DISPLAY").is_ok()
+        {
+            if let Ok((cap, inj)) = linux_impl::WaylandPortalCapturer::new_pair() {
+                return (Some(Box::new(cap)), Some(Box::new(inj)));
+            }
+        }
+    }
+    (
+        create_default_capturer().ok(),
+        create_default_injector().ok(),
+    )
+}
+
 pub fn create_default_capturer() -> Result<Box<dyn ScreenCapturer>> {
     #[cfg(target_os = "linux")]
     {
+        if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+            || std::env::var("WAYLAND_DISPLAY").is_ok()
+        {
+            if let Ok(wc) = linux_impl::WaylandPortalCapturer::new() {
+                return Ok(Box::new(wc));
+            }
+        }
         Ok(Box::new(linux_impl::X11Capturer::new()?))
     }
     #[cfg(target_os = "windows")]
