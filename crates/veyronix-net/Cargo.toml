@@ -1,0 +1,13 @@
+[package]
+name = "veyronix-net"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+veyronix-proto = { path = "../veyronix-proto" }

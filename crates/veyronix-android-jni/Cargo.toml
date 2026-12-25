@@ -1,0 +1,13 @@
+[package]
+name = "veyronix-android-jni"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+veyronix-proto = { path = "../veyronix-proto" }
+veyronix-media = { path = "../veyronix-media" }

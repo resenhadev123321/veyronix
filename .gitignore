@@ -1,0 +1,12 @@
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+*.jks
+*.keystore
+
+# Android build artifacts
+apps/veyronix-android/.gradle/
+apps/veyronix-android/local.properties
+apps/veyronix-android/app/build/
+apps/veyronix-android/app/src/main/jniLibs/

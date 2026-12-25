@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/veyronix-proto",
+    "crates/veyronix-media",
+    "crates/veyronix-platform",
+    "crates/veyronix-net",
+    "crates/veyronix-android-jni",
+    "apps/veyronix-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+authors = ["resenhadev"]
+repository = "https://github.com/resenhadev123321/veyronix"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+bincode = "1.3"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+blake3 = { version = "1.6", features = ["pure"] }
+rand = "0.8"
+argon2 = "0.5"
+zstd = "0.13"
+bytes = "1.9"
+clap = { version = "4.5", features = ["derive"] }
+directories = "6.0"
+hex = "0.4"

@@ -1,0 +1,9 @@
+[package]
+name = "veyronix-media"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lz4_flex = "0.11"
