@@ -1,5 +1,6 @@
 use crate::icons::{IconId, LetsIconSet};
 use crate::session::{IncomingDecision, SharedAppState, UiCommand};
+use crate::updater::{self, UpdateState};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -85,6 +86,7 @@ pub struct VeyronixApp {
     remote_zoom: f32,
     remote_fullscreen: bool,
     remote_mouse_down: [bool; 3],
+    update_state: Arc<Mutex<UpdateState>>,
     shots: Option<crate::shot::Shots>,
 }
 
@@ -168,6 +170,15 @@ impl VeyronixApp {
             remote_zoom: 1.0,
             remote_fullscreen: false,
             remote_mouse_down: [false; 3],
+            update_state: {
+                let slot = Arc::new(Mutex::new(UpdateState::Idle));
+                if std::env::var("VEYRONIX_SHOT_DIR").is_err()
+                    && std::env::var("VEYRONIX_DEMO").is_err()
+                {
+                    updater::spawn_check_updates(slot.clone(), true);
+                }
+                slot
+            },
             shots: crate::shot::Shots::from_env(),
         }
     }
@@ -1942,6 +1953,104 @@ impl VeyronixApp {
                                 });
                                 ui.add_space(4.0);
                             }
+
+                            ui.add_space(12.0);
+                            let upd = self.update_state.lock().unwrap().clone();
+                            ui.horizontal(|ui| {
+                                match &upd {
+                                    UpdateState::Checking => {
+                                        ui.label(
+                                            RichText::new("Verificando atualizações no GitHub...")
+                                                .size(12.0)
+                                                .color(ACCENT_BLUE_TEXT),
+                                        );
+                                    }
+                                    UpdateState::UpToDate(v) => {
+                                        ui.label(
+                                            RichText::new(format!("Você já está na versão mais recente ({v})."))
+                                                .size(12.0)
+                                                .color(STATUS_ONLINE),
+                                        );
+                                    }
+                                    UpdateState::Available { tag, .. } => {
+                                        ui.label(
+                                            RichText::new(format!("Nova versão disponível: {tag}"))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(ACCENT_BLUE_TEXT),
+                                        );
+                                    }
+                                    UpdateState::Downloading(pct) => {
+                                        ui.label(
+                                            RichText::new(format!("Baixando atualização... {pct}%"))
+                                                .size(12.0)
+                                                .color(ACCENT_BLUE_TEXT),
+                                        );
+                                    }
+                                    UpdateState::ReadyToRestart(_) => {
+                                        ui.label(
+                                            RichText::new("Atualização pronta para reiniciar!")
+                                                .size(12.0)
+                                                .color(STATUS_ONLINE),
+                                        );
+                                    }
+                                    UpdateState::Error(e) => {
+                                        ui.label(
+                                            RichText::new(e).size(11.5).color(DANGER_RED),
+                                        );
+                                    }
+                                    UpdateState::Idle => {}
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let UpdateState::Available { download_url, .. } = &upd {
+                                            if icon_action_button(
+                                                ui,
+                                                &self.icons,
+                                                IconId::Refresh,
+                                                "Atualizar",
+                                                ACCENT_BLUE,
+                                                ACCENT_BLUE_HOVER,
+                                                Vec2::new(112.0, 32.0),
+                                            ) {
+                                                updater::spawn_download_and_apply(
+                                                    self.update_state.clone(),
+                                                    download_url.clone(),
+                                                );
+                                            }
+                                        } else if let UpdateState::ReadyToRestart(exe) = &upd {
+                                            if icon_action_button(
+                                                ui,
+                                                &self.icons,
+                                                IconId::Refresh,
+                                                "Reiniciar",
+                                                STATUS_ONLINE,
+                                                ACCENT_BLUE,
+                                                Vec2::new(112.0, 32.0),
+                                            ) {
+                                                updater::restart_into(exe);
+                                            }
+                                        } else if !matches!(
+                                            upd,
+                                            UpdateState::Checking | UpdateState::Downloading(_)
+                                        ) && icon_action_button(
+                                            ui,
+                                            &self.icons,
+                                            IconId::Refresh,
+                                            "Atualizações",
+                                            BG_CARD_INNER,
+                                            NAV_ACTIVE_BG,
+                                            Vec2::new(126.0, 32.0),
+                                        ) {
+                                            updater::spawn_check_updates(
+                                                self.update_state.clone(),
+                                                false,
+                                            );
+                                        }
+                                    },
+                                );
+                            });
                         });
                 });
             });
@@ -2311,6 +2420,127 @@ impl VeyronixApp {
             });
         if let Some(id) = dismiss_id {
             self.state.lock().unwrap().dismiss_notice(id);
+        }
+    }
+
+    fn render_update_banner(&mut self, ctx: &egui::Context) {
+        let upd = self.update_state.lock().unwrap().clone();
+        match upd {
+            UpdateState::Available {
+                tag,
+                asset_name,
+                download_url,
+                ..
+            } => {
+                let mut dismiss = false;
+                let mut start_dl = false;
+                egui::TopBottomPanel::bottom("veyronix_update_bar")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(18, 30, 52))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
+                            .inner_margin(egui::Margin::symmetric(16, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            self.icons
+                                .ui_icon(ui, IconId::Refresh, 16.0, ACCENT_BLUE_TEXT);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Nova versão disponível no GitHub: {tag} ({asset_name})"
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Depois").clicked() {
+                                        dismiss = true;
+                                    }
+                                    if icon_action_button(
+                                        ui,
+                                        &self.icons,
+                                        IconId::Refresh,
+                                        "Atualizar agora",
+                                        ACCENT_BLUE,
+                                        ACCENT_BLUE_HOVER,
+                                        Vec2::new(136.0, 26.0),
+                                    ) {
+                                        start_dl = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                if dismiss {
+                    *self.update_state.lock().unwrap() = UpdateState::Idle;
+                } else if start_dl {
+                    updater::spawn_download_and_apply(self.update_state.clone(), download_url);
+                }
+            }
+            UpdateState::Downloading(pct) => {
+                egui::TopBottomPanel::bottom("veyronix_update_bar")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(18, 30, 52))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
+                            .inner_margin(egui::Margin::symmetric(16, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Baixando atualização do GitHub... {pct}%"
+                                ))
+                                .size(12.5)
+                                .color(ACCENT_BLUE_TEXT),
+                            );
+                            ui.add(egui::ProgressBar::new(pct as f32 / 100.0).desired_width(180.0));
+                        });
+                    });
+            }
+            UpdateState::ReadyToRestart(exe) => {
+                let mut restart = false;
+                egui::TopBottomPanel::bottom("veyronix_update_bar")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(16, 42, 28))
+                            .stroke(Stroke::new(1.0_f32, STATUS_ONLINE))
+                            .inner_margin(egui::Margin::symmetric(16, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Atualização instalada com sucesso!")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(STATUS_ONLINE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_action_button(
+                                        ui,
+                                        &self.icons,
+                                        IconId::Check,
+                                        "Reiniciar agora",
+                                        STATUS_ONLINE,
+                                        ACCENT_BLUE,
+                                        Vec2::new(138.0, 26.0),
+                                    ) {
+                                        restart = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                if restart {
+                    updater::restart_into(&exe);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2865,6 +3095,7 @@ impl eframe::App for VeyronixApp {
         };
 
         self.paint_custom_titlebar_and_resize(ctx);
+        self.render_update_banner(ctx);
         self.render_active_host_banner(ctx);
         self.render_connection_notices(ctx);
         self.render_incoming_request_popup(ctx);

@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -199,6 +200,19 @@ fun VeyronixMobileApp(nodeId: String) {
     var activeFps by remember { mutableStateOf(0f) }
     var remoteBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var showSecurityDialog by remember { mutableStateOf(false) }
+
+    val scope = rememberCoroutineScope()
+    val appVersion = remember { GitHubUpdater.currentVersion(context) }
+    var availableRelease by remember { mutableStateOf<AndroidReleaseInfo?>(null) }
+    var updateStatusMsg by remember { mutableStateOf<String?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(Unit) {
+        GitHubUpdater.checkLatestRelease(appVersion).onSuccess { rel ->
+            if (rel != null) availableRelease = rel
+        }
+    }
 
     var defaultPerms by remember { mutableStateOf(loadPerms(context)) }
     var deviceName by remember {
@@ -561,7 +575,47 @@ fun VeyronixMobileApp(nodeId: String) {
                         statusText = "Configurações salvas com sucesso."
                     }
                 )
-                MobileTab.Sobre -> MobileAboutScreen()
+                MobileTab.Sobre -> MobileAboutScreen(
+                    appVersion = appVersion,
+                    isCheckingUpdate = isCheckingUpdate,
+                    downloadProgress = downloadProgress,
+                    updateStatusMsg = updateStatusMsg,
+                    availableRelease = availableRelease,
+                    onCheckUpdates = {
+                        if (!isCheckingUpdate && downloadProgress == null) {
+                            isCheckingUpdate = true
+                            updateStatusMsg = "Verificando no GitHub..."
+                            scope.launch {
+                                GitHubUpdater.checkLatestRelease(appVersion)
+                                    .onSuccess { rel ->
+                                        if (rel != null) {
+                                            availableRelease = rel
+                                            updateStatusMsg = "Nova versão encontrada: ${rel.tag}"
+                                        } else {
+                                            updateStatusMsg = "Você já está na versão mais recente (v$appVersion)."
+                                        }
+                                    }
+                                    .onFailure { err ->
+                                        updateStatusMsg = "Erro: ${err.message}"
+                                    }
+                                isCheckingUpdate = false
+                            }
+                        }
+                    },
+                    onInstallUpdate = { rel ->
+                        if (downloadProgress == null) {
+                            downloadProgress = 0
+                            scope.launch {
+                                GitHubUpdater.downloadAndInstallApk(context, rel.downloadUrl) { pct ->
+                                    downloadProgress = pct
+                                }.onFailure { err ->
+                                    updateStatusMsg = "Erro no download: ${err.message}"
+                                }
+                                downloadProgress = null
+                            }
+                        }
+                    },
+                )
             }
             }
         }
@@ -591,6 +645,60 @@ fun VeyronixMobileApp(nodeId: String) {
                     colors = ButtonDefaults.buttonColors(containerColor = VeyronixColors.DangerRed)
                 ) {
                     Text("Cancelar", color = Color.White)
+                }
+            }
+        )
+    }
+
+    availableRelease?.let { rel ->
+        AlertDialog(
+            onDismissRequest = { if (downloadProgress == null) availableRelease = null },
+            containerColor = VeyronixColors.BgCard,
+            title = {
+                Text("Atualização disponível (${rel.tag})", color = VeyronixColors.TextPrimary, fontSize = 16.sp)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Uma nova versão do Veyronix foi publicada no GitHub.",
+                        color = VeyronixColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    downloadProgress?.let { pct ->
+                        LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            color = VeyronixColors.AccentBlue,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("Baixando APK... $pct%", color = VeyronixColors.AccentBlueText, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = downloadProgress == null,
+                    onClick = {
+                        downloadProgress = 0
+                        scope.launch {
+                            GitHubUpdater.downloadAndInstallApk(context, rel.downloadUrl) { pct ->
+                                downloadProgress = pct
+                            }.onFailure { err ->
+                                updateStatusMsg = "Erro ao baixar atualização: ${err.message}"
+                            }
+                            downloadProgress = null
+                            availableRelease = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VeyronixColors.AccentBlue)
+                ) {
+                    Text(if (downloadProgress == null) "Atualizar agora" else "Baixando...", color = Color.White)
+                }
+            },
+            dismissButton = {
+                if (downloadProgress == null) {
+                    TextButton(onClick = { availableRelease = null }) {
+                        Text("Depois", color = VeyronixColors.TextSecondary)
+                    }
                 }
             }
         )
@@ -1758,7 +1866,15 @@ private fun MobileSettingsScreen(
 }
 
 @Composable
-private fun MobileAboutScreen() {
+private fun MobileAboutScreen(
+    appVersion: String,
+    isCheckingUpdate: Boolean,
+    downloadProgress: Int?,
+    updateStatusMsg: String?,
+    availableRelease: AndroidReleaseInfo?,
+    onCheckUpdates: () -> Unit,
+    onInstallUpdate: (AndroidReleaseInfo) -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1776,7 +1892,7 @@ private fun MobileAboutScreen() {
             Column {
                 Text("Veyronix", color = VeyronixColors.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                 Text("Conecte. Controle. Faça mais.", color = VeyronixColors.AccentBlueText, fontSize = 13.sp)
-                Text("v0.1.0 · MIT + No Capture License (MITNC-1.1)", color = VeyronixColors.TextMuted, fontSize = 11.sp)
+                Text("v$appVersion · MIT + No Capture License (MITNC-1.1)", color = VeyronixColors.TextMuted, fontSize = 11.sp)
             }
         }
         Surface(
@@ -1792,6 +1908,49 @@ private fun MobileAboutScreen() {
                 Text("• Criptografia E2E: Ed25519 + X25519 + ChaCha20-Poly1305", color = VeyronixColors.TextSecondary, fontSize = 12.5.sp)
                 Text("• Compressão de vídeo: XOR-delta + LZ4", color = VeyronixColors.TextSecondary, fontSize = 12.5.sp)
                 Text("• Ícones: Lets Icons (Free Icon Pack 1800+) por Leonid Tsvetkov · CC BY 4.0", color = VeyronixColors.TextSecondary, fontSize = 12.5.sp)
+            }
+        }
+        Surface(
+            color = VeyronixColors.BgCard,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, VeyronixColors.BorderSubtle),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Atualizações (GitHub)", color = VeyronixColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                if (updateStatusMsg != null) {
+                    Text(updateStatusMsg, color = VeyronixColors.AccentBlueText, fontSize = 12.sp)
+                }
+                if (downloadProgress != null) {
+                    LinearProgressIndicator(
+                        progress = { downloadProgress / 100f },
+                        color = VeyronixColors.AccentBlue,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (availableRelease != null) {
+                    Button(
+                        enabled = downloadProgress == null,
+                        onClick = { onInstallUpdate(availableRelease) },
+                        colors = ButtonDefaults.buttonColors(containerColor = VeyronixColors.AccentBlue),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Baixar e instalar ${availableRelease.tag}", color = Color.White)
+                    }
+                } else {
+                    OutlinedButton(
+                        enabled = !isCheckingUpdate && downloadProgress == null,
+                        onClick = onCheckUpdates,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (isCheckingUpdate) "Verificando..." else "Verificar atualizações",
+                            color = VeyronixColors.TextPrimary
+                        )
+                    }
+                }
             }
         }
     }

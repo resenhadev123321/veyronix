@@ -20,3 +20,9 @@ veyronix-proto = { path = "../../crates/veyronix-proto" }
 veyronix-media = { path = "../../crates/veyronix-media" }
 veyronix-platform = { path = "../../crates/veyronix-platform" }
 veyronix-net = { path = "../../crates/veyronix-net" }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+ureq = { version = "2.12", features = ["json"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["json", "native-tls"] }

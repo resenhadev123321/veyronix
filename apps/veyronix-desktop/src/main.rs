@@ -5,6 +5,7 @@ mod session;
 mod shot;
 mod storage;
 mod ui;
+mod updater;
 
 use anyhow::Result;
 use clap::Parser;
@@ -147,6 +148,7 @@ fn seed_demo(state: &Arc<Mutex<SharedAppState>>) {
 }
 
 fn main() -> Result<()> {
+    updater::cleanup_old_binary();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
